@@ -1,0 +1,24 @@
+{
+  "name": "Pdfly",
+  "short_name": "Pdfly",
+  "id": "./pdfly-app",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#dc2626",
+  "theme_color": "#dc2626",
+  "icons": [
+    {
+      "src": "pdfly-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "pdfly-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
