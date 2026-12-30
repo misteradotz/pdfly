@@ -426,6 +426,11 @@ var S={view:"edit",name:"",bytes:null,jsDoc:null,pages:0,cur:1,zoom:1,fitMode:"p
  pageW:595,pageH:842,items:[],hoverItem:null,editing:null,
  style:{family:"helvetica",size:14,bold:false,italic:false,color:"#111111",hl:"#ffe600",shape:"rect"}};
 var annSeq=1;
+/* Konteks file DriveHub: {driveFileId,acctEmail,name} bila dokumen dibuka
+   dari DriveHub; tombol Simpan lalu mengunggah kembali ke file Drive yang
+   sama. null = dokumen lokal (Simpan = unduh). */
+var DRIVE=null;
+var openedHandoffs={};
 function hasDoc(){return !!S.bytes}
 function curAnns(){return S.ann[S.cur]||(S.ann[S.cur]=[])}
 function markDirty(){S.dirty=true;$("#dirtyDot").style.display="inline"}
@@ -566,8 +571,9 @@ async function loadJs(){
  S.jsDoc=await pdfjsLib.getDocument({data:S.bytes.slice()}).promise;
  S.pages=S.jsDoc.numPages;S.cur=clamp(S.cur,1,S.pages);
 }
-async function openBytes(bytes,name){
+async function openBytes(bytes,name,drive){
  cancelInline();
+ DRIVE=drive||null;
  S.bytes=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
  S.name=name||"dokumen.pdf";S.ann={};S.cur=1;S.selId=null;
  S.undo=[];S.redo=[];updUndoBtns();clearDirty();
@@ -583,7 +589,11 @@ async function openBytes(bytes,name){
 }
 function updDocChrome(){
  $("#docName").textContent=hasDoc()?S.name:"Belum ada dokumen";
- $("#btnSave").disabled=!hasDoc();
+ $("#docName").title=DRIVE?S.name+" — file Google Drive ("+DRIVE.acctEmail+"). Simpan mengunggah kembali ke file ini.":(hasDoc()?S.name:"");
+ var bs=$("#btnSave");
+ bs.disabled=!hasDoc();
+ bs.innerHTML=icon("save")+"<span>"+(DRIVE?"Simpan ke Drive":"Simpan")+"</span>";
+ bs.title=DRIVE?"Unggah hasil edit kembali ke file Drive yang sama ("+DRIVE.acctEmail+")":"Unduh PDF hasil edit";
  renderConvSrc();renderCpSrc();
 }
 async function renderAll(){await renderPage();renderThumbs();updStatus()}
@@ -1300,20 +1310,92 @@ async function bakeAnn(doc,page,fonts,a,H){
 }
 async function effectiveBytes(){
  return anyAnn()?await buildPdfBytes():S.bytes.slice()}
+
+/* ================= simpan kembali ke Google Drive (via DriveHub) =================
+   Token akun dibaca dari sesi DriveHub di origin yang sama
+   (localStorage "drivehub.session.v1", cadangan IndexedDB
+   "drivehub-session"). Token tidak pernah lewat alamat URL. */
+function driveTokenFromJson(json,email){
+ try{var d=JSON.parse(json),acc=(d&&d.accounts)||[];
+  for(var i=0;i<acc.length;i++)
+   if(acc[i]&&acc[i].email===email&&acc[i].token)return acc[i].token;
+ }catch(e){}
+ return null;
+}
+function getDriveToken(email){
+ return new Promise(function(resolve){
+  var raw=null;
+  try{raw=localStorage.getItem("drivehub.session.v1")}catch(e){}
+  var tok=raw&&driveTokenFromJson(raw,email);
+  if(tok){resolve(tok);return}
+  if(!window.indexedDB){resolve(null);return}
+  try{
+   var req=indexedDB.open("drivehub-session",1);
+   req.onupgradeneeded=function(){req.result.createObjectStore("kv")};
+   req.onerror=function(){resolve(null)};
+   req.onsuccess=function(){
+    var db=req.result;
+    try{
+     var get=db.transaction("kv","readonly").objectStore("kv").get("session");
+     get.onsuccess=function(){db.close();
+      resolve(get.result?driveTokenFromJson(get.result,email):null)};
+     get.onerror=function(){db.close();resolve(null)};
+    }catch(e){db.close();resolve(null)}
+   };
+  }catch(e){resolve(null)}
+ });
+}
+async function uploadToDrive(bytes){
+ var token=await getDriveToken(DRIVE.acctEmail);
+ if(!token)throw new Error("Sesi DriveHub untuk "+DRIVE.acctEmail+
+  " tidak ditemukan di browser ini. Buka DriveHub, masuk lagi, lalu coba Simpan lagi.");
+ var resp=await fetch("https://www.googleapis.com/upload/drive/v3/files/"+
+  encodeURIComponent(DRIVE.driveFileId)+
+  "?uploadType=media&supportsAllDrives=true&fields=id,name,size,modifiedTime",
+  {method:"PATCH",
+   headers:{Authorization:"Bearer "+token,"Content-Type":"application/pdf"},
+   body:bytes});
+ if(resp.status===401)throw new Error("Sesi Google "+DRIVE.acctEmail+
+  " kedaluwarsa. Buka DriveHub untuk menyambung ulang, lalu coba Simpan lagi.");
+ if(!resp.ok){
+  var t="";try{t=await resp.text()}catch(e){}
+  throw new Error("Google menolak unggahan ("+resp.status+"). "+t.slice(0,140));
+ }
+ return await resp.json().catch(function(){return{}});
+}
 async function saveFlow(saveAs){
  if(!needDoc())return;
  cancelInline();
  var name=S.name;
  if(saveAs){
-  var r=await promptModal("Simpan sebagai","",
+  var r=await promptModal("Simpan sebagai",
+   DRIVE?"Salinan dengan nama baru diunduh ke perangkat ini. File Drive asal tidak berubah.":"",
    [{id:"v",label:"Nama file",value:S.name}]);
   if(!r||!r.v.trim())return;
   name=r.v.trim();if(!/\.pdf$/i.test(name))name+=".pdf"}
  try{
-  toast("Menyiapkan PDF hasil edit…");
+  toast(DRIVE&&!saveAs?"Mengunggah ke Google Drive…":"Menyiapkan PDF hasil edit…");
   var bytes=await buildPdfBytes();
+  if(DRIVE&&!saveAs){
+   try{
+    await uploadToDrive(bytes);
+   }catch(upErr){
+    /* Gagal unggah: jangan hilangkan hasil edit — unduh salinan cadangan,
+       dokumen tetap ditandai belum tersimpan agar bisa dicoba lagi. */
+    download(new Blob([bytes],{type:"application/pdf"}),name);
+    console.error(upErr);
+    toast(upErr.message+" Salinan cadangan sudah diunduh ke perangkat ini.",9000);
+    return;
+   }
+   S.bytes=bytes;S.ann={};S.selId=null;clearDirty();
+   await loadJs();await renderAll();updDocChrome();syncStyleControls();
+   toast("Tersimpan ke Drive: "+name+" ("+fmtSize(bytes.length)+
+    ") — file yang sama di akun "+DRIVE.acctEmail+" sudah diperbarui");
+   return;
+  }
   download(new Blob([bytes],{type:"application/pdf"}),name);
   S.bytes=bytes;S.name=name;S.ann={};S.selId=null;clearDirty();
+  if(saveAs)DRIVE=null; /* salinan nama baru = dokumen lokal */
   await loadJs();await renderAll();updDocChrome();syncStyleControls();
   toast("Tersimpan: "+name+" ("+fmtSize(bytes.length)+") — hasil edit sudah masuk ke file");
  }catch(err){console.error(err);toast("Gagal menyimpan: "+err.message,6000)}
@@ -1981,7 +2063,7 @@ function infoFlow(){
   '<h3 style="margin:12px 0 2px;font-size:24px">Pdfly</h3>'+
   '<p class="sub" style="margin:0">Editor PDF ringan di browser<br><b>Created by ClayFit</b></p></div>'+
   '<p class="sub">Empat fungsi utama: <b>Edit PDF</b> (klik teks asli untuk mengubah, tambah/hapus teks, font, ukuran, warna, tebal/miring, gambar, tanda tangan, stabilo, catatan), <b>Gabung PDF</b>, <b>Konversi</b> (Word, Excel, gambar, teks), dan <b>Kompres</b> sampai di bawah 1 MB.</p>'+
-  '<p class="sub">Semua proses berjalan di perangkatmu — file tidak diunggah ke server. Bagian dari keluarga aplikasi ClayFit: Wordly, Sheetly, Slidely, dan Pdfly.</p>'+
+  '<p class="sub">Semua proses berjalan di perangkatmu. File lokal tidak diunggah ke server; file yang dibuka dari <b>DriveHub</b> bisa disimpan kembali langsung ke Google Drive dengan tombol <b>Simpan ke Drive</b>. Bagian dari keluarga aplikasi ClayFit: Wordly, Sheetly, Slidely, dan Pdfly.</p>'+
   '<table class="keys">'+
   '<tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Buka PDF</td></tr>'+
   '<tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Simpan / unduh PDF hasil edit</td></tr>'+
@@ -2096,6 +2178,125 @@ var resizeT=null;
 window.addEventListener("resize",function(){clearTimeout(resizeT);
  resizeT=setTimeout(function(){
   if(hasDoc()&&S.view==="edit"&&S.fitMode)fitZoom(S.fitMode)},240)});
+/* ================= terima file dari DriveHub =================
+   Dua jalur serah-terima (lihat DriveHub):
+   1) IndexedDB "drivehub-handoff"/"files" dengan kunci dari parameter
+      ?drivehub=<id> (satu origin di GitHub Pages; tetap jalan walau tab
+      dimuat ulang).
+   2) postMessage dari tab DriveHub: {type:"drivehub:handoff"} dibalas
+      {type:"drivehub:request"}, lalu DriveHub mengirim
+      {type:"drivehub:file", arrayBuffer, ...}; setelah terbuka dibalas
+      {type:"drivehub:ack"} dan entri IndexedDB dihapus.
+   driveFileId + acctEmail disimpan di DRIVE supaya Simpan mengunggah
+   kembali ke file Drive yang sama. */
+var DRIVEHUB_ORIGIN="https://misteradotz.github.io";
+function handoffIdFromUrl(){
+ try{return new URLSearchParams(location.search).get("drivehub")}catch(e){return null}
+}
+function handoffDB(cb){
+ if(!window.indexedDB){cb(null);return}
+ try{
+  var req=indexedDB.open("drivehub-handoff",1);
+  req.onupgradeneeded=function(){req.result.createObjectStore("files",{keyPath:"id"})};
+  req.onsuccess=function(){cb(req.result)};
+  req.onerror=function(){cb(null)};
+ }catch(e){cb(null)}
+}
+function readHandoff(id){
+ return new Promise(function(resolve){
+  handoffDB(function(db){
+   if(!db){resolve(null);return}
+   try{
+    var get=db.transaction("files","readonly").objectStore("files").get(id);
+    get.onsuccess=function(){db.close();resolve(get.result||null)};
+    get.onerror=function(){db.close();resolve(null)};
+   }catch(e){db.close();resolve(null)}
+  });
+ });
+}
+function deleteHandoff(id){
+ handoffDB(function(db){
+  if(!db)return;
+  try{
+   var tx=db.transaction("files","readwrite");
+   tx.objectStore("files").delete(id);
+   tx.oncomplete=function(){db.close()};
+   tx.onerror=function(){db.close()};
+  }catch(e){db.close()}
+ });
+}
+function ackHandoff(id,target,origin){
+ try{(target||window.opener)&&
+  (target||window.opener).postMessage(
+   {type:"drivehub:ack",handoffId:id,app:"pdfly"},origin||DRIVEHUB_ORIGIN)}
+ catch(e){}
+}
+async function openHandoffFile(meta,bytes,ackTarget,ackOrigin){
+ var id=meta.handoffId||meta.id;
+ if(id&&openedHandoffs[id]){ackHandoff(id,ackTarget,ackOrigin);return true}
+ if(id)openedHandoffs[id]=true;
+ var name=meta.name||"dokumen.pdf";
+ if(!/\.pdf$/i.test(name))name+=".pdf";
+ try{
+  await openBytes(bytes,name,meta.driveFileId?{
+   driveFileId:meta.driveFileId,acctEmail:meta.acctEmail||"",name:name}:null);
+  toast("Dibuka dari DriveHub: "+name+" — "+S.pages+" halaman. "+
+   (DRIVE?"Klik Simpan ke Drive untuk menyimpan hasil edit ke file yang sama."
+          :"Klik teksnya untuk mengedit."),5200);
+  if(id){deleteHandoff(id);ackHandoff(id,ackTarget,ackOrigin)}
+  return true;
+ }catch(err){
+  console.error(err);
+  if(id)delete openedHandoffs[id];
+  toast("Gagal membuka file dari DriveHub: "+err.message,8000);
+  return false;
+ }
+}
+window.addEventListener("message",function(ev){
+ if(!ev.data||typeof ev.data!=="object")return;
+ if(ev.origin!==DRIVEHUB_ORIGIN&&ev.origin!==location.origin)return;
+ var d=ev.data;
+ if(d.app&&d.app!=="pdfly")return;
+ if(d.type==="drivehub:handoff"&&d.handoffId){
+  if(openedHandoffs[d.handoffId]){ackHandoff(d.handoffId,ev.source,ev.origin);return}
+  /* Coba IndexedDB dulu; kalau belum ada, minta DriveHub kirim isinya. */
+  readHandoff(d.handoffId).then(function(rec){
+   if(rec&&rec.blob){
+    rec.blob.arrayBuffer().then(function(buf){
+     openHandoffFile({id:rec.id,name:rec.name,driveFileId:rec.driveFileId,
+      acctEmail:rec.acctEmail},new Uint8Array(buf),ev.source,ev.origin)});
+   }else if(ev.source){
+    try{ev.source.postMessage({type:"drivehub:request",
+     handoffId:d.handoffId,app:"pdfly"},ev.origin)}catch(e){}
+   }
+  });
+ }
+ else if(d.type==="drivehub:file"&&d.arrayBuffer){
+  openHandoffFile(d,new Uint8Array(d.arrayBuffer),ev.source,ev.origin);
+ }
+});
+async function tryOpenFromDriveHub(id){
+ toast("Membuka file dari DriveHub…",6000);
+ var rec=await readHandoff(id);
+ if(rec&&rec.blob){
+  var buf=await rec.blob.arrayBuffer();
+  return await openHandoffFile({id:rec.id,name:rec.name,
+   driveFileId:rec.driveFileId,acctEmail:rec.acctEmail},
+   new Uint8Array(buf),window.opener,DRIVEHUB_ORIGIN);
+ }
+ /* Belum ada di IndexedDB: minta ke tab DriveHub (opener) dan tunggu
+    kiriman postMessage-nya; DriveHub juga mengirim "handoff" berulang. */
+ if(window.opener){
+  for(var i=0;i<8;i++)(function(n){
+   setTimeout(function(){
+    if(openedHandoffs[id])return;
+    try{window.opener.postMessage({type:"drivehub:request",
+     handoffId:id,app:"pdfly"},DRIVEHUB_ORIGIN)}catch(e){}
+   },n*700)})(i);
+ }
+ return false;
+}
+
 (async function init(){
  renderFuncNav();renderTools();initStyleControls();initChrome();
  initPointer();initMerge();initConvert();initCompress();
@@ -2104,6 +2305,29 @@ window.addEventListener("resize",function(){clearTimeout(resizeT);
   $("#emptyDoc").classList.add("show");
   $("#pageWrap").style.display="none";
   toast("Pustaka PDF gagal dimuat — periksa koneksi lalu muat ulang",8000);
+  return;
+ }
+ var dhId=handoffIdFromUrl();
+ if(dhId){
+  /* Dibuka dari DriveHub: jangan tampilkan dokumen contoh. */
+  $("#emptyDoc").classList.add("show");
+  $("#pageWrap").style.display="none";
+  var card=$("#emptyDoc .emptyCard");
+  if(card)card.innerHTML="<h2>Membuka file dari DriveHub…</h2>"+
+   "<p>Isi PDF sedang diambil dari DriveHub. Kalau lebih dari beberapa detik "+
+   "tidak terbuka, kembali ke DriveHub lalu klik <b>Buka di Pdfly</b> lagi.</p>"+
+   '<div class="row"><button class="btn" id="emptySample2">Dokumen Contoh</button></div>';
+  var sb=$("#emptySample2");
+  if(sb)sb.onclick=async function(){
+   await openBytes(await makeSample(),"Contoh-Pdfly.pdf")};
+  var opened=await tryOpenFromDriveHub(dhId);
+  if(!opened){
+   /* Beri waktu kiriman postMessage; kalau tetap gagal, beri tahu jelas. */
+   setTimeout(function(){
+    if(!openedHandoffs[dhId]&&!hasDoc())
+     toast("File dari DriveHub belum diterima. Kembali ke DriveHub lalu klik Buka di Pdfly lagi.",9000);
+   },12000);
+  }
   return;
  }
  try{
